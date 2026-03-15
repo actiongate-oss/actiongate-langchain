@@ -3,4 +3,4 @@
 from .actiongate_langchain import GatedTool, gated_tool
 
 __all__ = ["GatedTool", "gated_tool"]
-__version__ = "0.1.0"
+__version__ = "0.1.1"
