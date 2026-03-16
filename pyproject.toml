@@ -4,8 +4,8 @@ build-backend = "hatchling.build"
 
 [project]
 name = "actiongate-langchain"
-version = "0.1.1"
-description = "Gate LangChain tool execution through ActionGate primitives."
+version = "0.2.0"
+description = "Gate LangChain tool execution through ActionGate primitives before execution."
 readme = "README.md"
 license = "Apache-2.0"
 requires-python = ">=3.12"
@@ -16,8 +16,8 @@ keywords = [
     "actiongate",
     "langchain",
     "ai-agents",
-    "guardrails",
     "tool-use",
+    "execution-control",
 ]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -29,18 +29,18 @@ classifiers = [
     "Typing :: Typed",
 ]
 dependencies = [
-    "actiongate>=0.2.0",
+    "actiongate>=0.2.2",
     "langchain-core>=0.2.0",
 ]
 
 [project.optional-dependencies]
-budget = ["budgetgate>=0.2.0"]
-rules = ["rulegate>=0.2.0"]
-audit = ["auditgate>=0.1.0"]
+budget = ["budgetgate>=0.3.0"]
+rules = ["rulegate>=0.2.2"]
+audit = ["auditgate>=0.2.0"]
 all = [
-    "budgetgate>=0.2.0",
-    "rulegate>=0.2.0",
-    "auditgate>=0.1.0",
+    "budgetgate>=0.3.0",
+    "rulegate>=0.2.2",
+    "auditgate>=0.2.0",
 ]
 dev = [
     "pytest>=8.0",

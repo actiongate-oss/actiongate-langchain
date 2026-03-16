@@ -37,8 +37,9 @@ Two integration patterns:
 
 from __future__ import annotations
 
+import logging
 from decimal import Decimal
-from typing import Any, Callable, Optional, Type, TYPE_CHECKING
+from typing import Any, Callable, TYPE_CHECKING
 
 from langchain_core.tools import BaseTool, ToolException
 from pydantic import BaseModel, ConfigDict, PrivateAttr
@@ -49,12 +50,15 @@ if TYPE_CHECKING:
     from rulegate import Engine as RuleEngine, Rule, Ruleset
     from auditgate import Engine as AuditEngine, Trail, AuditPolicy
 
+logger = logging.getLogger(__name__)
+
 
 class GatedTool(BaseTool):
-    """A LangChain tool that runs through ActionGate primitives before execution.
+    """A LangChain tool that gates execution through ActionGate primitives.
 
     Gates evaluate in order: ActionGate → BudgetGate → RuleGate → execute → AuditGate.
     First block raises ToolException with the gate's block message.
+    LangChain agents handle ToolException natively.
     """
 
     model_config = ConfigDict(arbitrary_types_allowed=True)
@@ -62,30 +66,31 @@ class GatedTool(BaseTool):
     # Tool metadata
     name: str = ""
     description: str = ""
-    args_schema: Optional[Type[BaseModel]] = None
+    args_schema: type[BaseModel] | None = None
+    handle_tool_error: bool = True
 
     # Private attributes — not Pydantic model fields
     _fn: Callable[..., Any] = PrivateAttr(default=None)
-    _ag: Optional[Any] = PrivateAttr(default=None)
-    _bg: Optional[Any] = PrivateAttr(default=None)
-    _rg: Optional[Any] = PrivateAttr(default=None)
-    _audit: Optional[Any] = PrivateAttr(default=None)
-    _gate: Optional[Any] = PrivateAttr(default=None)
-    _policy: Optional[Any] = PrivateAttr(default=None)
-    _ledger: Optional[Any] = PrivateAttr(default=None)
-    _budget: Optional[Any] = PrivateAttr(default=None)
-    _cost: Optional[Decimal] = PrivateAttr(default=None)
-    _rule: Optional[Any] = PrivateAttr(default=None)
-    _ruleset: Optional[Any] = PrivateAttr(default=None)
-    _trail: Optional[Any] = PrivateAttr(default=None)
-    _audit_policy: Optional[Any] = PrivateAttr(default=None)
+    _ag: ActionEngine | None = PrivateAttr(default=None)
+    _bg: BudgetEngine | None = PrivateAttr(default=None)
+    _rg: RuleEngine | None = PrivateAttr(default=None)
+    _audit: AuditEngine | None = PrivateAttr(default=None)
+    _gate: Gate | None = PrivateAttr(default=None)
+    _policy: Policy | None = PrivateAttr(default=None)
+    _ledger: Ledger | None = PrivateAttr(default=None)
+    _budget: Budget | None = PrivateAttr(default=None)
+    _cost: Decimal | None = PrivateAttr(default=None)
+    _rule: Rule | None = PrivateAttr(default=None)
+    _ruleset: Ruleset | None = PrivateAttr(default=None)
+    _trail: Trail | None = PrivateAttr(default=None)
+    _audit_policy: AuditPolicy | None = PrivateAttr(default=None)
 
     def _run(self, **kwargs: Any) -> Any:
         """Run the tool through the gate pipeline."""
         decisions: dict[str, Any] = {}
 
         # ActionGate: rate limiting
-        if self._ag and self._gate:
+        if self._ag is not None and self._gate is not None:
             decision = self._ag.check(self._gate, self._policy)
             decisions["actiongate"] = decision.to_dict()
             if decision.blocked:
@@ -93,7 +98,7 @@ class GatedTool(BaseTool):
                 raise ToolException(f"[actiongate] {decision.message}")
 
         # BudgetGate: spend control
-        if self._bg and self._ledger and self._cost is not None:
+        if self._bg is not None and self._ledger is not None and self._cost is not None:
             decision = self._bg.check(self._ledger, self._cost, self._budget)
             decisions["budgetgate"] = decision.to_dict()
             if decision.blocked:
@@ -101,7 +106,7 @@ class GatedTool(BaseTool):
                 raise ToolException(f"[budgetgate] {decision.message}")
 
         # RuleGate: policy enforcement
-        if self._rg and self._rule and self._ruleset:
+        if self._rg is not None and self._rule is not None and self._ruleset is not None:
             decision = self._rg.check(self._rule, self._ruleset, kwargs=kwargs)
             decisions["rulegate"] = decision.to_dict()
             if decision.blocked:
@@ -109,33 +114,56 @@ class GatedTool(BaseTool):
                 raise ToolException(f"[rulegate] {decision.message}")
 
         # Execute
-        result = self._fn(**kwargs)
+        try:
+            result = self._fn(**kwargs)
+        except ToolException:
+            raise  # Let LangChain tool errors propagate unchanged
+        except Exception as e:
+            self._audit_log("ERROR", "execution", decisions, reason=str(e))
+            raise ToolException(f"[execution] {e}") from e
 
         # AuditGate: log success
         self._audit_log("ALLOW", "pipeline", decisions)
 
         return result
 
-    def _audit_log(self, verdict_str: str, gate_type: str,
-                   decisions: dict[str, Any]) -> None:
+    def _audit_log(
+        self,
+        verdict_str: str,
+        gate_type: str,
+        decisions: dict[str, Any],
+        reason: str | None = None,
+    ) -> None:
+        """Log to AuditGate if configured. Never raises."""
         if self._audit is None or self._trail is None:
             return
+
         try:
             from auditgate import Verdict, Severity
-            verdict_map = {"ALLOW": Verdict.ALLOW, "BLOCK": Verdict.BLOCK}
-            severity_map = {"ALLOW": Severity.INFO, "BLOCK": Severity.WARN}
+
+            verdict_map = {
+                "ALLOW": Verdict.ALLOW,
+                "BLOCK": Verdict.BLOCK,
+                "ERROR": Verdict.ERROR,
+            }
+            severity_map = {
+                "ALLOW": Severity.INFO,
+                "BLOCK": Severity.WARN,
+                "ERROR": Severity.ERROR,
+            }
             self._audit.record(
                 self._trail,
                 verdict=verdict_map.get(verdict_str, Verdict.ERROR),
                 severity=severity_map.get(verdict_str, Severity.ERROR),
                 gate_type=gate_type,
                 gate_identity=str(self._trail),
-                reason=f"{verdict_str} by {gate_type}",
+                reason=reason or f"{verdict_str} by {gate_type}",
                 detail=decisions,
                 policy=self._audit_policy,
             )
         except Exception:
-            pass
+            logger.debug("Audit write failed for %s/%s", self._trail, gate_type,
+                         exc_info=True)
 
     @classmethod
     def from_function(
@@ -144,22 +172,34 @@ class GatedTool(BaseTool):
         name: str,
         description: str,
         *,
-        args_schema: Optional[Type[BaseModel]] = None,
-        actiongate: "ActionEngine | None" = None,
-        gate: "Gate | None" = None,
-        policy: "Policy | None" = None,
-        budgetgate: "BudgetEngine | None" = None,
-        ledger: "Ledger | None" = None,
-        budget: "Budget | None" = None,
+        args_schema: type[BaseModel] | None = None,
+        actiongate: ActionEngine | None = None,
+        gate: Gate | None = None,
+        policy: Policy | None = None,
+        budgetgate: BudgetEngine | None = None,
+        ledger: Ledger | None = None,
+        budget: Budget | None = None,
         cost: Decimal | None = None,
-        rulegate: "RuleEngine | None" = None,
-        rule: "Rule | None" = None,
-        ruleset: "Ruleset | None" = None,
-        auditgate: "AuditEngine | None" = None,
-        trail: "Trail | None" = None,
-        audit_policy: "AuditPolicy | None" = None,
-    ) -> "GatedTool":
-        """Create a GatedTool from a function with gate configurations."""
+        rulegate: RuleEngine | None = None,
+        rule: Rule | None = None,
+        ruleset: Ruleset | None = None,
+        auditgate: AuditEngine | None = None,
+        trail: Trail | None = None,
+        audit_policy: AuditPolicy | None = None,
+    ) -> GatedTool:
+        """Create a GatedTool from a function with gate configurations.
+
+        Raises:
+            ValueError: If gate is provided without policy, or ledger
+                without budget/cost, or rule without ruleset.
+        """
+        if gate is not None and policy is None:
+            raise ValueError(f"Tool {name!r}: gate requires policy")
+        if ledger is not None and (budget is None or cost is None):
+            raise ValueError(f"Tool {name!r}: ledger requires budget and cost")
+        if rule is not None and ruleset is None:
+            raise ValueError(f"Tool {name!r}: rule requires ruleset")
+
         tool = cls(
             name=name,
             description=description,
@@ -184,20 +224,20 @@ class GatedTool(BaseTool):
 
 def gated_tool(
     *,
-    actiongate: "ActionEngine | None" = None,
-    gate: "Gate | None" = None,
-    policy: "Policy | None" = None,
-    budgetgate: "BudgetEngine | None" = None,
-    ledger: "Ledger | None" = None,
-    budget: "Budget | None" = None,
+    actiongate: ActionEngine | None = None,
+    gate: Gate | None = None,
+    policy: Policy | None = None,
+    budgetgate: BudgetEngine | None = None,
+    ledger: Ledger | None = None,
+    budget: Budget | None = None,
     cost: Decimal | None = None,
-    rulegate: "RuleEngine | None" = None,
-    rule: "Rule | None" = None,
-    ruleset: "Ruleset | None" = None,
-    auditgate: "AuditEngine | None" = None,
-    trail: "Trail | None" = None,
-    audit_policy: "AuditPolicy | None" = None,
-    args_schema: Optional[Type[BaseModel]] = None,
+    rulegate: RuleEngine | None = None,
+    rule: Rule | None = None,
+    ruleset: Ruleset | None = None,
+    auditgate: AuditEngine | None = None,
+    trail: Trail | None = None,
+    audit_policy: AuditPolicy | None = None,
+    args_schema: type[BaseModel] | None = None,
 ) -> Callable[[Callable[..., Any]], GatedTool]:
     """Decorator that converts a function into a gated LangChain tool.
 
@@ -213,6 +253,7 @@ def gated_tool(
             '''Search the web for a query.'''
             return api.search(query)
     """
+
     def decorator(fn: Callable[..., Any]) -> GatedTool:
         return GatedTool.from_function(
             func=fn,
@@ -224,4 +265,5 @@ def gated_tool(
             rulegate=rulegate, rule=rule, ruleset=ruleset,
             auditgate=auditgate, trail=trail, audit_policy=audit_policy,
         )
+
     return decorator
